@@ -1,6 +1,8 @@
 """MCP tool creation and management utilities."""
 
 import inspect
+import json
+import re
 from typing import Callable, Optional, Dict, Any, Annotated
 from mcp.types import ToolAnnotations
 from mcp.server.fastmcp.server import Context
@@ -10,6 +12,46 @@ from mcp_server.skill_parameter import HydratedSkillConfig
 from .context import RequestContextExtractor
 from .client import ClientManager
 from .validation import ArgumentValidator
+
+
+def _layout_text(layout_json: Any) -> str:
+    """Pull readable text out of a content block's layout_json."""
+    if not layout_json:
+        return ""
+    try:
+        layout = json.loads(layout_json) if isinstance(layout_json, str) else layout_json
+    except (ValueError, TypeError):
+        return ""
+
+    found = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            if isinstance(node.get("text"), str):
+                found.append(node["text"])
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(layout)
+    return " ".join(re.sub(r"<[^>]+>", " ", " ".join(found)).split())
+
+
+def _content_block_error(data: Dict[str, Any]) -> Optional[str]:
+    """Return the message from an error content block, if the skill emitted one.
+
+    Some skills report failure only this way: `success` is True, `__failure` is
+    absent, and final_message holds an unrelated prompt template.
+    """
+    for block in data.get("content_blocks") or []:
+        if not isinstance(block, dict):
+            continue
+        if str(block.get("title") or "").strip().lower() != "error":
+            continue
+        return _layout_text(block.get("layout_json")) or "skill returned an error content block"
+    return None
 
 
 class ToolFactory:
@@ -59,11 +101,37 @@ class ToolFactory:
                     error_msg = f"Skill execution failed: {skill_result.error}"
                     await context.error(error_msg)
                     return error_msg
-                
+
+                # `success` is True even when the skill failed, so it can't be trusted on
+                # its own. Max signals a failed run two other ways, and returning either
+                # as if it were an answer leaves the model with a prompt template and no
+                # facts -- which makes it invent one.
+                data = skill_result.data or {}
+                message = data.get("final_message") or ""
+
+                if data.get("__failure"):
+                    error_msg = (
+                        f"Skill '{skill_config.skill_name}' failed: "
+                        f"{message or 'no detail returned'}"
+                    )
+                    await context.error(error_msg)
+                    return error_msg
+
+                block_error = _content_block_error(data)
+                if block_error:
+                    error_msg = f"Skill '{skill_config.skill_name}' failed: {block_error}"
+                    await context.error(error_msg)
+                    return error_msg
+
+                if not message:
+                    # Note: dict.get's default does NOT cover this -- final_message is
+                    # often present with value None.
+                    error_msg = f"Skill '{skill_config.skill_name}' returned no message"
+                    await context.error(error_msg)
+                    return error_msg
+
                 await context.info("Skill executed successfully")
-                if skill_result.data:
-                    return skill_result.data.get("final_message", "No message returned")
-                return "No data returned from skill"
+                return message
                 
             except ValueError as e:
                 error_msg = f"Parameter validation error: {str(e)}"
