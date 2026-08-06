@@ -94,9 +94,20 @@ class ToolFactory:
             field_info = Field(description=param.description or f"Parameter {param.name}")
             
             if param.constrained_values:
+                # For multi-valued params base_type is List[str], so the enum constrains
+                # each ITEM, not the array. Emitting {"type": "array", "enum": [...strings...]}
+                # is unsatisfiable -- no array can equal a string -- so any client that
+                # actually enforces JSON Schema rejects every possible argument. Observed
+                # 2026-08-05: M365 Copilot refused to dispatch a single call to
+                # trend_analysis or dimension_breakout because of this.
+                extra = (
+                    {"items": {"type": "string", "enum": param.constrained_values}}
+                    if param.is_multi
+                    else {"enum": param.constrained_values}
+                )
                 field_info = Field(
                     description=param.description or f"Parameter {param.name}",
-                    json_schema_extra={"enum": param.constrained_values}
+                    json_schema_extra=extra
                 )
             
             annotated_type = Annotated[base_type, field_info]
