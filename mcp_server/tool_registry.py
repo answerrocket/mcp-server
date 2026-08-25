@@ -9,6 +9,51 @@ from mcp_server.skill_parameter import HydratedSkillConfig
 from mcp_server.utils import ToolFactory, SkillService, RequestContextExtractor, ClientManager
 from answer_rocket.client import AnswerRocketClient
 
+def _flatten_nullable_schema(mcp: FastMCP, tool_name: str) -> None:
+    """Rewrite `anyOf: [X, {"type": "null"}]` properties to plain `X`.
+
+    Every Max skill parameter arrives with is_required=False, so ToolFactory wraps
+    it in Optional[...] and pydantic emits a nullable union. Microsoft 365 Copilot's
+    orchestrator rejects those unions during its own parameter validation and never
+    dispatches the call -- observed 2026-08-05 as five ListToolsRequests and zero
+    CallToolRequests, with Copilot reporting a "schema validation error".
+
+    Dropping the null branch is safe: nothing is required, and
+    ArgumentValidator.validate_skill_arguments already skips None values, so an
+    omitted parameter behaves identically. Optional[...] is left intact on the
+    Python signature, so a client that does send an explicit null still validates.
+    """
+    try:
+        tool = mcp._tool_manager._tools[tool_name]
+    except (AttributeError, KeyError):
+        logging.warning(f"Could not flatten schema for {tool_name}: tool not found")
+        return
+
+    props = (tool.parameters or {}).get("properties")
+    if not props:
+        return
+
+    for name, prop in props.items():
+        branches = prop.get("anyOf")
+        if not branches or len(branches) != 2:
+            continue
+
+        non_null = [b for b in branches if b.get("type") != "null"]
+        if len(non_null) != 1:
+            continue
+
+        merged = dict(non_null[0])
+        # Preserve the annotations pydantic hoisted to the wrapper level.
+        for carried in ("description", "title"):
+            if carried in prop and carried not in merged:
+                merged[carried] = prop[carried]
+        # A `default: null` contradicts the now non-nullable type -- drop it.
+        if "default" in prop and prop["default"] is not None:
+            merged["default"] = prop["default"]
+
+        props[name] = merged
+
+
 class ToolRegistry:
     """Manages dynamic registration of skills as MCP tools.
     
@@ -60,6 +105,8 @@ class ToolRegistry:
             annotations=annotations,
             structured_output=True
         )
+
+        _flatten_nullable_schema(self.mcp, skill_config.tool_name)
 
         logging.info(f"Registered tool: {skill_config.tool_name}")
     
